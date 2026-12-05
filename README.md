@@ -74,7 +74,8 @@ python3 unmanic_lang_strip.py --yes --share Movies --scope all
 |---|---|---|
 | `--unmanic-url` | `http://localhost:8888` | Where Unmanic's web UI/API lives |
 | `--shares-root` | `/mnt/user` | Host path where your shares live |
-| `--container-root` | same as `--shares-root` | How that same path appears *inside* the Unmanic container, if its bind mount uses a different path (e.g. Unmanic sees `/library` for your host's `/mnt/user`) |
+| `--container-name` | `unmanic` | Name of the running Unmanic container, used to auto-detect its real bind mounts via `docker inspect` |
+| `--container-root` | — (auto-detect) | Skip auto-detection — manually give the container-side path equivalent to the chosen share |
 | `--appdata-path` | `/mnt/user/appdata/unmanic` | Unmanic's appdata dir, for the pip-cache fix below |
 | `--audio-languages` | `eng` | Comma-separated language codes to keep for audio |
 | `--subtitle-languages` | `eng` | Comma-separated language codes to keep for subtitles |
@@ -110,6 +111,21 @@ container's own init script also re-asserts PUID/PGID ownership on every
 boot, which is why this fix has to re-run every time rather than being a
 one-off — this script already does that automatically at the start of
 every invocation.
+
+## Host path vs. container path
+
+Unmanic sees your share at whatever path its own bind mount uses inside
+the container — which is often *not* the same as the host path, and (in
+practice) doesn't follow any consistent naming pattern even across
+different shares on the same container (e.g. host `/mnt/user/Movies` →
+container `/library/movies`, but host `/mnt/user/TVSHOWS` → container
+`/library/newtv` — no relation between the two). This script auto-detects
+the real mapping via `docker inspect <container>` for whichever share you
+pick, shows you what it found, and asks you to confirm before using it.
+If nothing's detected (the share genuinely isn't mounted into the
+container at all), it'll ask you to type the container-side path
+manually — which usually means you need to add a bind mount for that
+share first.
 
 ## Known limitations
 

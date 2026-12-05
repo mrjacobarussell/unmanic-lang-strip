@@ -361,8 +361,63 @@ def pending_collision_count(unmanic_url, library_id, title_name):
     return sum(1 for t in d.get("results", []) if t.get("library_id") != library_id)
 
 
-def queue_file(unmanic_url, library_id, host_path, shares_root, container_root):
-    container_path = host_path.replace(shares_root, container_root, 1)
+def get_container_mounts(container_name):
+    """Real bind mounts of the running Unmanic container, via `docker
+    inspect` - returns [] (fail soft) if docker isn't available, the
+    container isn't found, or we're not actually running alongside it."""
+    try:
+        out = subprocess.run(["docker", "inspect", container_name, "--format", "{{json .Mounts}}"],
+                              capture_output=True, text=True, timeout=10)
+        if out.returncode != 0:
+            return []
+        mounts = json.loads(out.stdout)
+        return [m for m in mounts if m.get("Type") == "bind" and m.get("Source") and m.get("Destination")]
+    except Exception:
+        return []
+
+
+def translate_via_mounts(host_path, mounts):
+    # Pick the longest matching Source so a nested mount wins over a
+    # broader parent one, mirroring how Docker itself resolves overlaps.
+    best = None
+    for m in mounts:
+        src = m["Source"].rstrip("/")
+        if host_path == src or host_path.startswith(src + "/"):
+            if best is None or len(src) > len(best["Source"].rstrip("/")):
+                best = m
+    if best is None:
+        return None
+    return best["Destination"].rstrip("/") + host_path[len(best["Source"].rstrip("/")):]
+
+
+def resolve_container_mapping(container_name, share_path, auto_yes):
+    """Figure out the real container-side path for this share, via the
+    container's actual bind mounts rather than assuming any naming
+    convention - different mounts can (and do, in practice) use
+    completely unrelated destination paths for the same share."""
+    mounts = get_container_mounts(container_name)
+    detected = translate_via_mounts(share_path, mounts)
+    if detected:
+        prompt = f"Detected mount: host '{share_path}' -> container '{detected}'. Use this? [Y/n] "
+        if auto_yes or input(prompt).strip().lower() in ("", "y"):
+            def to_container(host_path):
+                return detected + host_path[len(share_path):]
+            return to_container
+        print("Rejected the detected mount.")
+
+    print(f"No usable auto-detected mount for '{share_path}'.")
+    manual = input(f"What's the equivalent path INSIDE the Unmanic container for '{share_path}'? ").strip()
+    if not manual:
+        print("No path given - cannot continue.")
+        sys.exit(1)
+
+    def to_container(host_path):
+        return manual.rstrip("/") + host_path[len(share_path):]
+    return to_container
+
+
+def queue_file(unmanic_url, library_id, host_path, to_container):
+    container_path = to_container(host_path)
     try:
         resp = api(unmanic_url, "/pending/create", {"path": container_path, "library_id": library_id, "type": "local"})
         return resp.get("id")
@@ -391,7 +446,7 @@ def wait_for_completion(unmanic_url, title_name, expected_count, start_ts, timeo
     return None, None
 
 
-def process_title(unmanic_url, library_id, title_path, title_name, shares_root, container_root, csv_writer):
+def process_title(unmanic_url, library_id, title_path, title_name, to_container, csv_writer):
     collision = pending_collision_count(unmanic_url, library_id, title_name)
     if collision > 0:
         print(f"  SKIP - {collision} tasks already pending under another library")
@@ -404,13 +459,13 @@ def process_title(unmanic_url, library_id, title_path, title_name, shares_root, 
         return
 
     before = dir_size(title_path)
-    set_library_path(unmanic_url, library_id, LIBRARY_NAME, title_path.replace(shares_root, container_root, 1))
+    set_library_path(unmanic_url, library_id, LIBRARY_NAME, to_container(title_path))
     time.sleep(1)
 
     start_ts = time.time()
     queued_ids = []
     for f in files:
-        tid = queue_file(unmanic_url, library_id, f, shares_root, container_root)
+        tid = queue_file(unmanic_url, library_id, f, to_container)
         if tid is not None:
             queued_ids.append(tid)
     bump_to_top(unmanic_url, queued_ids)
@@ -431,7 +486,7 @@ def process_title(unmanic_url, library_id, title_path, title_name, shares_root, 
     csv_writer.writerow([title_name, "complete", before, after, saved, len(queued_ids), fails])
 
 
-def run_batch(unmanic_url, library_id, share_path, titles, shares_root, container_root, csv_path):
+def run_batch(unmanic_url, library_id, share_path, titles, to_container, csv_path):
     already_done = set()
     write_header = not os.path.exists(csv_path)
     if not write_header:
@@ -448,7 +503,7 @@ def run_batch(unmanic_url, library_id, share_path, titles, shares_root, containe
             if title in already_done:
                 continue
             print(f"=== {title} ===")
-            process_title(unmanic_url, library_id, os.path.join(share_path, title), title, shares_root, container_root, writer)
+            process_title(unmanic_url, library_id, os.path.join(share_path, title), title, to_container, writer)
             f.flush()
 
 
@@ -460,7 +515,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--unmanic-url", default=DEFAULT_UNMANIC_URL)
     ap.add_argument("--shares-root", default=DEFAULT_SHARES_ROOT, help="Host path where shares live, e.g. /mnt/user")
-    ap.add_argument("--container-root", default=None, help="How that same share path appears inside the Unmanic container, if different from --shares-root (default: same path)")
+    ap.add_argument("--container-name", default=DEFAULT_CONTAINER_NAME, help="Name of the running Unmanic container, used to auto-detect its real bind mounts")
+    ap.add_argument("--container-root", default=None, help="Skip auto-detection - manually specify the container-side path equivalent to the chosen share")
     ap.add_argument("--appdata-path", default=DEFAULT_APPDATA, help="Unmanic's appdata dir (for the pip cache fix)")
     ap.add_argument("--audio-languages", default="eng")
     ap.add_argument("--subtitle-languages", default="eng")
@@ -476,8 +532,6 @@ def main():
     ap.add_argument("--skip-worker-group", action="store_true", help="Don't prompt for/assign a worker group - leave default routing")
     args = ap.parse_args()
 
-    container_root = args.container_root or args.shares_root
-
     if not check_connection(args.unmanic_url):
         sys.exit(1)
 
@@ -492,6 +546,12 @@ def main():
         sys.exit(1)
     share = args.share or prompt_numbered_choice(shares, "Pick a share to run on:")
     share_path = os.path.join(args.shares_root, share)
+
+    if args.container_root:
+        container_share_path = args.container_root
+        to_container = lambda host_path: container_share_path + host_path[len(share_path):]
+    else:
+        to_container = resolve_container_mapping(args.container_name, share_path, args.yes)
 
     titles = list_titles(share_path)
     if not titles:
@@ -511,7 +571,8 @@ def main():
 
     print(f"Processing {len(target_titles)} title(s) from '{share}'.")
 
-    library_id = get_or_create_library(args.unmanic_url, LIBRARY_NAME, os.path.join(share_path, target_titles[0]).replace(args.shares_root, container_root, 1))
+    initial_container_path = to_container(os.path.join(share_path, target_titles[0]))
+    library_id = get_or_create_library(args.unmanic_url, LIBRARY_NAME, initial_container_path)
     configure_plugin_settings(args.unmanic_url, library_id, args.audio_languages, args.subtitle_languages, args.strip_codecs)
 
     if not args.skip_worker_group:
@@ -522,11 +583,9 @@ def main():
             pick_or_create_worker_group(args.unmanic_url, tag, args.yes)
         else:
             print("--yes set with no --worker-group - leaving default worker routing (pass --worker-group or --skip-worker-group to silence this).")
-        set_library_path(args.unmanic_url, library_id, LIBRARY_NAME,
-                          os.path.join(share_path, target_titles[0]).replace(args.shares_root, container_root, 1),
-                          tags=[tag])
+        set_library_path(args.unmanic_url, library_id, LIBRARY_NAME, initial_container_path, tags=[tag])
 
-    run_batch(args.unmanic_url, library_id, share_path, target_titles, args.shares_root, container_root, args.csv)
+    run_batch(args.unmanic_url, library_id, share_path, target_titles, to_container, args.csv)
     print("Done. See", args.csv, "for per-title results.")
 
 
