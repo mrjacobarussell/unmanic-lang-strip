@@ -1,0 +1,112 @@
+# unmanic-lang-strip
+
+Strip non-English audio/subtitle tracks (and all ASS/SSA subtitle tracks,
+which can cause Plex playback problems) from a media library, driven
+entirely through [Unmanic](https://unmanic.app)'s REST API. No video
+re-encoding — every change is a fast stream-copy remux.
+
+Interactive by default: pick a share, pick a scope (all shows / one show /
+an alphabet range), and go. Safe to interrupt and re-run — already-finished
+shows are skipped via the progress CSV.
+
+## What it actually does to a file
+
+For every video file in scope:
+- Keeps only audio tracks tagged with a language you specify (default `eng`).
+- Keeps only subtitle tracks tagged with a language you specify (default `eng`).
+- Strips every ASS/SSA-format subtitle track regardless of its language tag.
+- **Never touches a file whose only audio track(s) are in a language you
+  don't keep** — if nothing matches, it leaves that file's audio alone
+  rather than risk a silent file.
+- Never strips an untagged/`und`-tagged track just because it's untagged —
+  only tracks explicitly tagged with a non-kept language get removed.
+
+## Prerequisites
+
+- Unmanic already running and reachable (default assumed: `http://localhost:8888`).
+- Default install location assumed: standard Unraid community-app layout —
+  appdata at `/mnt/user/appdata/unmanic`, shares under `/mnt/user/<share>`.
+  Both overridable (see Options below) if your setup differs.
+- Two Unmanic plugins, installed automatically if missing (with your
+  confirmation unless `--yes` is passed):
+  - [`keep_stream_by_language`](https://github.com/Unmanic/unmanic-plugins) — does the actual audio/subtitle language filtering.
+  - [`remove_streams_by_codec`](https://github.com/j7126/unmanic-remove_streams_by_codec) — strips ASS/SSA regardless of language.
+  - [`file_size_metrics`](https://github.com/Unmanic/unmanic-plugins) (optional) — adds a before/after size panel in Unmanic's own UI.
+
+## Usage
+
+```
+python3 unmanic_lang_strip.py
+```
+
+Fully interactive: prompts for which share to run on, then whether to
+process all shows, one specific show (type 3+ letters to search, picks the
+single match or lets you choose from a list; type more letters and search
+again if nothing matched), or an alphabet range (e.g. `A` or `C-F`).
+
+Non-interactive / scriptable:
+
+```
+python3 unmanic_lang_strip.py --yes --share TVSHOWS --scope alphabet --letters A-E
+python3 unmanic_lang_strip.py --yes --share TVSHOWS --scope show --show "Breaking Bad (2008) {tvdb-81189} [tvdbid-81189]"
+python3 unmanic_lang_strip.py --yes --share Movies --scope all
+```
+
+## Options
+
+| Flag | Default | What it's for |
+|---|---|---|
+| `--unmanic-url` | `http://localhost:8888` | Where Unmanic's web UI/API lives |
+| `--shares-root` | `/mnt/user` | Host path where your shares live |
+| `--container-root` | same as `--shares-root` | How that same path appears *inside* the Unmanic container, if its bind mount uses a different path (e.g. Unmanic sees `/library` for your host's `/mnt/user`) |
+| `--appdata-path` | `/mnt/user/appdata/unmanic` | Unmanic's appdata dir, for the pip-cache fix below |
+| `--audio-languages` | `eng` | Comma-separated language codes to keep for audio |
+| `--subtitle-languages` | `eng` | Comma-separated language codes to keep for subtitles |
+| `--strip-codecs` | `ass,ssa` | Comma-separated codecs to strip regardless of language |
+| `--csv` | `strip_progress.csv` | Where per-show results get logged |
+| `--yes` | off | Don't prompt — auto-install missing plugins, auto-fix the pip cache |
+
+## The pip-cache fix (and why it runs every single time)
+
+Unmanic's container reinstalls every enabled plugin's Python dependencies
+on **every boot** — not once ever. If any plugin needs something heavy
+(torch, a full CUDA toolkit, etc.), and pip's own download cache isn't
+persisted outside the container, every restart redownloads gigabytes from
+scratch. This script creates a persistent cache dir and fixes its
+ownership automatically each run.
+
+Two things you need to do yourself, once:
+1. Add a bind mount in your Unmanic container: `<appdata-path>/pip-cache` → `/root/.cache/pip`.
+2. Give the Unmanic container enough memory (its default template caps it
+   at 3GB, shared across every concurrent worker it runs — under real load
+   this isn't enough and the kernel OOM-kills the whole process in a tight
+   restart loop, independent of anything this script does). 8-16GB is a
+   safer floor on a modern host.
+
+The ownership quirk: that cache directory needs to be owned by **root**,
+not whatever PUID/PGID the rest of Unmanic's appdata uses — pip's own
+cache-safety check is strict about matching the UID that actually invokes
+it, which is root during container init, not the service user. The
+container's own init script also re-asserts PUID/PGID ownership on every
+boot, which is why this fix has to re-run every time rather than being a
+one-off — this script already does that automatically at the start of
+every invocation.
+
+## Known limitations
+
+- Collisions: if the same files are also pending in another Unmanic
+  library (e.g. a separate transcode pipeline watching the same share),
+  this script detects and skips them rather than double-processing. It
+  distinguishes its own in-flight work (from an earlier interrupted run)
+  from a genuine external collision, so it won't falsely skip its own
+  queue forever.
+- Show titles containing a colon (`:`) don't reliably match Unmanic's
+  history-search API, which can cause this script to report a false
+  "timeout" on an already-successfully-completed show. Verify with a
+  disk-size check before assuming it actually failed.
+- Subtitle-only savings are small in absolute terms (text streams are
+  tiny) — the real space win is audio-track stripping on multi-dub files.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

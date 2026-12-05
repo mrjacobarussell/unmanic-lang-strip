@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""
+unmanic-lang-strip
+
+Interactively strip non-English audio/subtitle tracks (and all ASS/SSA
+subtitle tracks, which are known to cause Plex playback problems) from a
+media library, driven entirely through Unmanic's REST API.
+
+No dependencies beyond the Python 3 standard library.
+"""
+
+import argparse
+import csv
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+DEFAULT_UNMANIC_URL = os.environ.get("UNMANIC_URL", "http://localhost:8888")
+DEFAULT_SHARES_ROOT = os.environ.get("UNMANIC_SHARES_ROOT", "/mnt/user")
+DEFAULT_APPDATA = os.environ.get("UNMANIC_APPDATA", "/mnt/user/appdata/unmanic")
+DEFAULT_CONTAINER_NAME = os.environ.get("UNMANIC_CONTAINER", "unmanic")
+LIBRARY_NAME = "LANG_STRIP_RUNNER"
+COMMUNITY_REPO_URL = "https://raw.githubusercontent.com/Josh5/unmanic-plugins/repo/repo.json"
+
+# Required for the core strip. file_size_metrics is cosmetic (adds a
+# before/after size panel in Unmanic's own UI) and skipped if install fails.
+REQUIRED_PLUGINS = ["keep_stream_by_language", "remove_streams_by_codec"]
+OPTIONAL_PLUGINS = ["file_size_metrics"]
+
+VIDEO_EXT_RE = re.compile(r".*\.(mkv|mp4|avi|ts|m2ts)$", re.IGNORECASE)
+
+
+# --------------------------------------------------------------------------
+# Unmanic API
+# --------------------------------------------------------------------------
+
+def api(unmanic_url, path, payload=None, method="POST", timeout=20):
+    url = f"{unmanic_url}/unmanic/api/v2{path}"
+    data = json.dumps(payload if payload is not None else {}).encode()
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode())
+
+
+def check_connection(unmanic_url):
+    try:
+        api(unmanic_url, "/settings/libraries", method="GET")
+        return True
+    except Exception as e:
+        print(f"Cannot reach Unmanic at {unmanic_url}: {e}")
+        return False
+
+
+def list_installed_plugin_ids(unmanic_url):
+    d = api(unmanic_url, "/plugins/installed", {"start": 0, "length": 500})
+    return {p["plugin_id"] for p in d.get("results", [])}
+
+
+def ensure_plugin_repo(unmanic_url):
+    try:
+        api(unmanic_url, "/plugins/repos/update", {"repos_list": [COMMUNITY_REPO_URL]})
+    except Exception:
+        pass  # likely already registered by default on a fresh Unmanic install
+
+
+def install_plugin(unmanic_url, plugin_id):
+    api(unmanic_url, "/plugins/install", {"plugin_id": plugin_id})
+
+
+def ensure_plugins_installed(unmanic_url, auto_yes):
+    installed = list_installed_plugin_ids(unmanic_url)
+    missing_required = [p for p in REQUIRED_PLUGINS if p not in installed]
+    missing_optional = [p for p in OPTIONAL_PLUGINS if p not in installed]
+    if not missing_required and not missing_optional:
+        return True
+
+    print("Missing Unmanic plugins:")
+    for p in missing_required:
+        print(f"  (required) {p}")
+    for p in missing_optional:
+        print(f"  (optional) {p}")
+
+    if not auto_yes:
+        if input("Install missing plugins now? [y/N] ").strip().lower() != "y":
+            print("Required plugins must be installed (manually, or rerun with --yes) before continuing.")
+            return not missing_required
+    ensure_plugin_repo(unmanic_url)
+    for p in missing_required + missing_optional:
+        try:
+            install_plugin(unmanic_url, p)
+            print(f"  installed {p}")
+        except Exception as e:
+            print(f"  FAILED to install {p}: {e}")
+            if p in REQUIRED_PLUGINS:
+                return False
+    return True
+
+
+def get_or_create_library(unmanic_url, name, initial_path):
+    d = api(unmanic_url, "/settings/libraries", method="GET")
+    for lib in d.get("libraries", []):
+        if lib["name"] == name:
+            return lib["id"]
+
+    enabled_plugins = [{"plugin_id": p} for p in REQUIRED_PLUGINS]
+    if OPTIONAL_PLUGINS and OPTIONAL_PLUGINS[0] in list_installed_plugin_ids(unmanic_url):
+        enabled_plugins.append({"plugin_id": OPTIONAL_PLUGINS[0]})
+
+    api(unmanic_url, "/settings/library/write", {
+        "library_config": {
+            "id": 0, "name": name, "path": initial_path,
+            "enable_remote_only": False, "enable_scanner": False, "enable_inotify": False,
+            "priority_score": 0,
+        },
+        "plugins": {"enabled_plugins": enabled_plugins},
+    })
+    d = api(unmanic_url, "/settings/libraries", method="GET")
+    for lib in d.get("libraries", []):
+        if lib["name"] == name:
+            return lib["id"]
+    raise RuntimeError("Failed to create library")
+
+
+def set_library_path(unmanic_url, library_id, name, path):
+    api(unmanic_url, "/settings/library/write", {
+        "library_config": {
+            "id": library_id, "name": name, "path": path,
+            "enable_remote_only": False, "enable_scanner": False, "enable_inotify": False,
+            "priority_score": 0,
+        },
+        "plugins": {"enabled_plugins": [{"plugin_id": p} for p in REQUIRED_PLUGINS]},
+    })
+
+
+def configure_plugin_settings(unmanic_url, library_id, audio_langs, sub_langs, strip_codecs):
+    info = api(unmanic_url, "/plugins/info", {"plugin_id": "keep_stream_by_language", "library_id": library_id})
+    settings = info.get("settings", [])
+    updates = {
+        "audio_languages": audio_langs,
+        "subtitle_languages": sub_langs,
+        # keep_undefined MUST be True: with False, a file that has one
+        # correctly-tagged kept-language audio track AND a second track
+        # that's actually also a kept language but mistagged 'und' would
+        # have that second track wrongly stripped. True only ever strips
+        # tracks explicitly tagged as a language NOT in the keep list.
+        "keep_undefined": True,
+        # fail_safe=True is the literal "don't touch a file whose only
+        # audio is a language we don't keep" guard - if nothing matches,
+        # it keeps all audio untouched rather than risking a silent file.
+        "fail_safe": True,
+    }
+    for s in settings:
+        if s["key"] in updates:
+            s["value"] = updates[s["key"]]
+    api(unmanic_url, "/plugins/settings/update", {"plugin_id": "keep_stream_by_language", "library_id": library_id, "settings": settings})
+
+    info2 = api(unmanic_url, "/plugins/info", {"plugin_id": "remove_streams_by_codec", "library_id": library_id})
+    settings2 = info2.get("settings", [])
+    for s in settings2:
+        if s["key"] == "Codecs":
+            s["value"] = strip_codecs
+    api(unmanic_url, "/plugins/settings/update", {"plugin_id": "remove_streams_by_codec", "library_id": library_id, "settings": settings2})
+
+
+# --------------------------------------------------------------------------
+# Pip cache fix (same bug found/fixed live this session)
+# --------------------------------------------------------------------------
+
+def fix_pip_cache(appdata_path, auto_yes):
+    cache_dir = os.path.join(appdata_path, "pip-cache")
+    if not os.path.isdir(cache_dir):
+        if not auto_yes and input(f"Create persistent pip cache at {cache_dir}? [y/N] ").strip().lower() != "y":
+            return
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+        except OSError as e:
+            print(f"Could not create {cache_dir}: {e}")
+            return
+        print(f"Created {cache_dir} — add it to your Unmanic container as a bind mount:")
+        print(f"  host:{cache_dir}  ->  container:/root/.cache/pip")
+
+    try:
+        st = os.stat(cache_dir)
+    except OSError:
+        return
+    # pip's own cache-ownership check is strict about UID match - the
+    # process that actually runs pip during container init is root, not
+    # the service's PUID/PGID, even though the rest of appdata uses PUID/PGID.
+    if st.st_uid != 0 and auto_yes:
+        os.chown(cache_dir, 0, 0)
+        print(f"Fixed ownership of {cache_dir} to root (pip requires UID match, not just write permission).")
+    elif st.st_uid != 0:
+        if input(f"{cache_dir} isn't owned by root (pip needs this exact match) - fix now? [y/N] ").strip().lower() == "y":
+            os.chown(cache_dir, 0, 0)
+            print("Fixed.")
+
+
+# --------------------------------------------------------------------------
+# Share / show discovery
+# --------------------------------------------------------------------------
+
+def list_shares(shares_root):
+    try:
+        return sorted(d for d in os.listdir(shares_root) if os.path.isdir(os.path.join(shares_root, d)))
+    except OSError as e:
+        print(f"Cannot list {shares_root}: {e}")
+        return []
+
+
+def list_shows(share_path):
+    try:
+        return sorted(d for d in os.listdir(share_path) if os.path.isdir(os.path.join(share_path, d)))
+    except OSError as e:
+        print(f"Cannot list {share_path}: {e}")
+        return []
+
+
+def prompt_numbered_choice(options, prompt_text):
+    for i, opt in enumerate(options, 1):
+        print(f"  {i}) {opt}")
+    while True:
+        raw = input(f"{prompt_text} ").strip()
+        if raw.isdigit() and 1 <= int(raw) <= len(options):
+            return options[int(raw) - 1]
+        print("Invalid choice, try again.")
+
+
+def search_shows_interactive(shows):
+    min_len = 3
+    while True:
+        term = input(f"Type {min_len}+ letters to search show names: ").strip()
+        if len(term) < min_len:
+            print(f"Need at least {min_len} letters.")
+            continue
+        matches = [s for s in shows if term.lower() in s.lower()]
+        if not matches:
+            print(f"No match for '{term}'. Try more/different letters (4+).")
+            min_len = max(min_len, len(term) + 1)
+            continue
+        if len(matches) == 1:
+            return matches[0]
+        print(f"{len(matches)} matches:")
+        choice = prompt_numbered_choice(matches + ["[search again]"], "Pick one (or search again):")
+        if choice == "[search again]":
+            continue
+        return choice
+
+
+def pick_alphabet_range(shows):
+    raw = input("Letter or range (e.g. 'A' or 'C-F'): ").strip().upper()
+    if "-" in raw:
+        lo, hi = raw.split("-", 1)
+    else:
+        lo = hi = raw
+    lo, hi = lo[:1], hi[:1]
+    return [s for s in shows if lo <= s[:1].upper() <= hi]
+
+
+# --------------------------------------------------------------------------
+# Processing (adapted from the session's strip_runner.py, with the two
+# real bugs found there already fixed)
+# --------------------------------------------------------------------------
+
+def search_term_for(show_name):
+    # Unmanic's task_label only contains the episode filename, not a
+    # folder's "(year) {tvdb-X} [tvdbid-Y]" suffix - searching with the
+    # full folder name against task history/pending always returns zero
+    # matches. Strip down to the bare title. Titles containing ':' still
+    # won't match reliably - this is an unresolved Unmanic search quirk,
+    # not something fixable client-side; false timeouts on those titles
+    # should be verified by disk size, not trusted blindly.
+    return show_name.split(" (")[0]
+
+
+def get_video_files(show_path):
+    out = subprocess.run(["find", show_path, "-type", "f"], capture_output=True, text=True)
+    return [p for p in out.stdout.splitlines() if VIDEO_EXT_RE.match(p)]
+
+
+def dir_size(path):
+    out = subprocess.run(["du", "-sb", path], capture_output=True, text=True)
+    return int(out.stdout.split()[0]) if out.stdout.strip() else 0
+
+
+def pending_collision_count(unmanic_url, library_id, show_name):
+    d = api(unmanic_url, "/pending/tasks", {"start": 0, "length": 500, "search_value": search_term_for(show_name)})
+    # Only count tasks NOT in our own library as real collisions - a match
+    # against our own library_id is just our own in-flight work from an
+    # earlier (crashed) run still draining, not an external block.
+    return sum(1 for t in d.get("results", []) if t.get("library_id") != library_id)
+
+
+def queue_file(unmanic_url, library_id, host_path, shares_root, container_root):
+    container_path = host_path.replace(shares_root, container_root, 1)
+    try:
+        resp = api(unmanic_url, "/pending/create", {"path": container_path, "library_id": library_id, "type": "local"})
+        return resp.get("id")
+    except Exception:
+        return None
+
+
+def bump_to_top(unmanic_url, task_ids):
+    if task_ids:
+        try:
+            api(unmanic_url, "/pending/reorder", {"id_list": task_ids, "position": "top"})
+        except Exception as e:
+            print(f"  WARN: failed to bump tasks to top: {e}")
+
+
+def wait_for_completion(unmanic_url, show_name, expected_count, start_ts, timeout_s=1800):
+    term = search_term_for(show_name)
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        d = api(unmanic_url, "/history/tasks", {"start": 0, "length": max(expected_count, 20), "search_value": term})
+        done = sum(1 for t in d.get("results", []) if t.get("finish_time", 0) > start_ts)
+        if done >= expected_count:
+            fails = sum(1 for t in d.get("results", []) if t.get("finish_time", 0) > start_ts and not t.get("task_success"))
+            return done, fails
+        time.sleep(10)
+    return None, None
+
+
+def process_show(unmanic_url, library_id, show_path, show_name, shares_root, container_root, csv_writer):
+    collision = pending_collision_count(unmanic_url, library_id, show_name)
+    if collision > 0:
+        print(f"  SKIP - {collision} tasks already pending under another library")
+        csv_writer.writerow([show_name, "skipped_collision", "", "", "", "", ""])
+        return
+
+    files = get_video_files(show_path)
+    if not files:
+        csv_writer.writerow([show_name, "no_video_files", "", "", "", "", ""])
+        return
+
+    before = dir_size(show_path)
+    set_library_path(unmanic_url, library_id, LIBRARY_NAME, show_path.replace(shares_root, container_root, 1))
+    time.sleep(1)
+
+    start_ts = time.time()
+    queued_ids = []
+    for f in files:
+        tid = queue_file(unmanic_url, library_id, f, shares_root, container_root)
+        if tid is not None:
+            queued_ids.append(tid)
+    bump_to_top(unmanic_url, queued_ids)
+
+    if not queued_ids:
+        csv_writer.writerow([show_name, "queue_failed", before, "", "", len(files), ""])
+        return
+
+    done, fails = wait_for_completion(unmanic_url, show_name, len(queued_ids), start_ts)
+    if done is None:
+        print(f"  TIMEOUT waiting for {show_name}")
+        csv_writer.writerow([show_name, "timeout", before, "", "", len(queued_ids), ""])
+        return
+
+    after = dir_size(show_path)
+    saved = before - after
+    print(f"  done={done}/{len(queued_ids)} fails={fails} before={before} after={after} saved={saved}")
+    csv_writer.writerow([show_name, "complete", before, after, saved, len(queued_ids), fails])
+
+
+def run_batch(unmanic_url, library_id, share_path, shows, shares_root, container_root, csv_path):
+    already_done = set()
+    write_header = not os.path.exists(csv_path)
+    if not write_header:
+        with open(csv_path) as f:
+            for row in csv.reader(f):
+                if row and row[0] != "show":
+                    already_done.add(row[0])
+
+    with open(csv_path, "a", newline="") as f:
+        writer = csv.writer(f)
+        if write_header:
+            writer.writerow(["show", "status", "before_bytes", "after_bytes", "saved_bytes", "episodes", "failures"])
+        for show in shows:
+            if show in already_done:
+                continue
+            print(f"=== {show} ===")
+            process_show(unmanic_url, library_id, os.path.join(share_path, show), show, shares_root, container_root, f)
+            f.flush()
+
+
+# --------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--unmanic-url", default=DEFAULT_UNMANIC_URL)
+    ap.add_argument("--shares-root", default=DEFAULT_SHARES_ROOT, help="Host path where shares live, e.g. /mnt/user")
+    ap.add_argument("--container-root", default=None, help="How that same share path appears inside the Unmanic container, if different from --shares-root (default: same path)")
+    ap.add_argument("--appdata-path", default=DEFAULT_APPDATA, help="Unmanic's appdata dir (for the pip cache fix)")
+    ap.add_argument("--audio-languages", default="eng")
+    ap.add_argument("--subtitle-languages", default="eng")
+    ap.add_argument("--strip-codecs", default="ass,ssa")
+    ap.add_argument("--csv", default="strip_progress.csv")
+    ap.add_argument("--yes", action="store_true", help="Don't prompt - auto-install plugins and auto-fix pip cache ownership")
+    ap.add_argument("--share", help="Skip the share-picker prompt")
+    ap.add_argument("--scope", choices=["all", "show", "alphabet"], help="Skip the scope-picker prompt")
+    ap.add_argument("--show", help="With --scope show: exact show folder name")
+    ap.add_argument("--letters", help="With --scope alphabet: e.g. 'A' or 'C-F'")
+    args = ap.parse_args()
+
+    container_root = args.container_root or args.shares_root
+
+    if not check_connection(args.unmanic_url):
+        sys.exit(1)
+
+    if not ensure_plugins_installed(args.unmanic_url, args.yes):
+        print("Cannot continue without the required plugins.")
+        sys.exit(1)
+
+    fix_pip_cache(args.appdata_path, args.yes)
+
+    shares = list_shares(args.shares_root)
+    if not shares:
+        sys.exit(1)
+    share = args.share or prompt_numbered_choice(shares, "Pick a share to run on:")
+    share_path = os.path.join(args.shares_root, share)
+
+    shows = list_shows(share_path)
+    if not shows:
+        print(f"No shows found under {share_path}")
+        sys.exit(1)
+
+    scope = args.scope or prompt_numbered_choice(["all", "show", "alphabet"], "Run on all shows, one picked show, or an alphabet range?")
+
+    if scope == "all":
+        target_shows = shows
+    elif scope == "show":
+        target_shows = [args.show] if args.show else [search_shows_interactive(shows)]
+    else:
+        target_shows = pick_alphabet_range(shows) if not args.letters else [
+            s for s in shows if (args.letters.split("-")[0][:1] <= s[:1].upper() <= (args.letters.split("-")[-1][:1]))
+        ]
+
+    print(f"Processing {len(target_shows)} show(s) from '{share}'.")
+
+    library_id = get_or_create_library(args.unmanic_url, LIBRARY_NAME, os.path.join(share_path, target_shows[0]).replace(args.shares_root, container_root, 1))
+    configure_plugin_settings(args.unmanic_url, library_id, args.audio_languages, args.subtitle_languages, args.strip_codecs)
+
+    run_batch(args.unmanic_url, library_id, share_path, target_shows, args.shares_root, container_root, args.csv)
+    print("Done. See", args.csv, "for per-show results.")
+
+
+if __name__ == "__main__":
+    main()
