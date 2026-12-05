@@ -201,7 +201,7 @@ def fix_pip_cache(appdata_path, auto_yes):
 
 
 # --------------------------------------------------------------------------
-# Share / show discovery
+# Share / title discovery
 # --------------------------------------------------------------------------
 
 def list_shares(shares_root):
@@ -212,7 +212,7 @@ def list_shares(shares_root):
         return []
 
 
-def list_shows(share_path):
+def list_titles(share_path):
     try:
         return sorted(d for d in os.listdir(share_path) if os.path.isdir(os.path.join(share_path, d)))
     except OSError as e:
@@ -230,14 +230,14 @@ def prompt_numbered_choice(options, prompt_text):
         print("Invalid choice, try again.")
 
 
-def search_shows_interactive(shows):
+def search_titles_interactive(titles):
     min_len = 3
     while True:
-        term = input(f"Type {min_len}+ letters to search show names: ").strip()
+        term = input(f"Type {min_len}+ letters to search title names: ").strip()
         if len(term) < min_len:
             print(f"Need at least {min_len} letters.")
             continue
-        matches = [s for s in shows if term.lower() in s.lower()]
+        matches = [s for s in titles if term.lower() in s.lower()]
         if not matches:
             print(f"No match for '{term}'. Try more/different letters (4+).")
             min_len = max(min_len, len(term) + 1)
@@ -251,14 +251,14 @@ def search_shows_interactive(shows):
         return choice
 
 
-def pick_alphabet_range(shows):
+def pick_alphabet_range(titles):
     raw = input("Letter or range (e.g. 'A' or 'C-F'): ").strip().upper()
     if "-" in raw:
         lo, hi = raw.split("-", 1)
     else:
         lo = hi = raw
     lo, hi = lo[:1], hi[:1]
-    return [s for s in shows if lo <= s[:1].upper() <= hi]
+    return [s for s in titles if lo <= s[:1].upper() <= hi]
 
 
 # --------------------------------------------------------------------------
@@ -266,7 +266,7 @@ def pick_alphabet_range(shows):
 # real bugs found there already fixed)
 # --------------------------------------------------------------------------
 
-def search_term_for(show_name):
+def search_term_for(title_name):
     # Unmanic's task_label only contains the episode filename, not a
     # folder's "(year) {tvdb-X} [tvdbid-Y]" suffix - searching with the
     # full folder name against task history/pending always returns zero
@@ -274,11 +274,11 @@ def search_term_for(show_name):
     # won't match reliably - this is an unresolved Unmanic search quirk,
     # not something fixable client-side; false timeouts on those titles
     # should be verified by disk size, not trusted blindly.
-    return show_name.split(" (")[0]
+    return title_name.split(" (")[0]
 
 
-def get_video_files(show_path):
-    out = subprocess.run(["find", show_path, "-type", "f"], capture_output=True, text=True)
+def get_video_files(title_path):
+    out = subprocess.run(["find", title_path, "-type", "f"], capture_output=True, text=True)
     return [p for p in out.stdout.splitlines() if VIDEO_EXT_RE.match(p)]
 
 
@@ -287,8 +287,8 @@ def dir_size(path):
     return int(out.stdout.split()[0]) if out.stdout.strip() else 0
 
 
-def pending_collision_count(unmanic_url, library_id, show_name):
-    d = api(unmanic_url, "/pending/tasks", {"start": 0, "length": 500, "search_value": search_term_for(show_name)})
+def pending_collision_count(unmanic_url, library_id, title_name):
+    d = api(unmanic_url, "/pending/tasks", {"start": 0, "length": 500, "search_value": search_term_for(title_name)})
     # Only count tasks NOT in our own library as real collisions - a match
     # against our own library_id is just our own in-flight work from an
     # earlier (crashed) run still draining, not an external block.
@@ -312,8 +312,8 @@ def bump_to_top(unmanic_url, task_ids):
             print(f"  WARN: failed to bump tasks to top: {e}")
 
 
-def wait_for_completion(unmanic_url, show_name, expected_count, start_ts, timeout_s=1800):
-    term = search_term_for(show_name)
+def wait_for_completion(unmanic_url, title_name, expected_count, start_ts, timeout_s=1800):
+    term = search_term_for(title_name)
     deadline = time.time() + timeout_s
     while time.time() < deadline:
         d = api(unmanic_url, "/history/tasks", {"start": 0, "length": max(expected_count, 20), "search_value": term})
@@ -325,20 +325,20 @@ def wait_for_completion(unmanic_url, show_name, expected_count, start_ts, timeou
     return None, None
 
 
-def process_show(unmanic_url, library_id, show_path, show_name, shares_root, container_root, csv_writer):
-    collision = pending_collision_count(unmanic_url, library_id, show_name)
+def process_title(unmanic_url, library_id, title_path, title_name, shares_root, container_root, csv_writer):
+    collision = pending_collision_count(unmanic_url, library_id, title_name)
     if collision > 0:
         print(f"  SKIP - {collision} tasks already pending under another library")
-        csv_writer.writerow([show_name, "skipped_collision", "", "", "", "", ""])
+        csv_writer.writerow([title_name, "skipped_collision", "", "", "", "", ""])
         return
 
-    files = get_video_files(show_path)
+    files = get_video_files(title_path)
     if not files:
-        csv_writer.writerow([show_name, "no_video_files", "", "", "", "", ""])
+        csv_writer.writerow([title_name, "no_video_files", "", "", "", "", ""])
         return
 
-    before = dir_size(show_path)
-    set_library_path(unmanic_url, library_id, LIBRARY_NAME, show_path.replace(shares_root, container_root, 1))
+    before = dir_size(title_path)
+    set_library_path(unmanic_url, library_id, LIBRARY_NAME, title_path.replace(shares_root, container_root, 1))
     time.sleep(1)
 
     start_ts = time.time()
@@ -350,39 +350,39 @@ def process_show(unmanic_url, library_id, show_path, show_name, shares_root, con
     bump_to_top(unmanic_url, queued_ids)
 
     if not queued_ids:
-        csv_writer.writerow([show_name, "queue_failed", before, "", "", len(files), ""])
+        csv_writer.writerow([title_name, "queue_failed", before, "", "", len(files), ""])
         return
 
-    done, fails = wait_for_completion(unmanic_url, show_name, len(queued_ids), start_ts)
+    done, fails = wait_for_completion(unmanic_url, title_name, len(queued_ids), start_ts)
     if done is None:
-        print(f"  TIMEOUT waiting for {show_name}")
-        csv_writer.writerow([show_name, "timeout", before, "", "", len(queued_ids), ""])
+        print(f"  TIMEOUT waiting for {title_name}")
+        csv_writer.writerow([title_name, "timeout", before, "", "", len(queued_ids), ""])
         return
 
-    after = dir_size(show_path)
+    after = dir_size(title_path)
     saved = before - after
     print(f"  done={done}/{len(queued_ids)} fails={fails} before={before} after={after} saved={saved}")
-    csv_writer.writerow([show_name, "complete", before, after, saved, len(queued_ids), fails])
+    csv_writer.writerow([title_name, "complete", before, after, saved, len(queued_ids), fails])
 
 
-def run_batch(unmanic_url, library_id, share_path, shows, shares_root, container_root, csv_path):
+def run_batch(unmanic_url, library_id, share_path, titles, shares_root, container_root, csv_path):
     already_done = set()
     write_header = not os.path.exists(csv_path)
     if not write_header:
         with open(csv_path) as f:
             for row in csv.reader(f):
-                if row and row[0] != "show":
+                if row and row[0] != "title":
                     already_done.add(row[0])
 
     with open(csv_path, "a", newline="") as f:
         writer = csv.writer(f)
         if write_header:
-            writer.writerow(["show", "status", "before_bytes", "after_bytes", "saved_bytes", "episodes", "failures"])
-        for show in shows:
-            if show in already_done:
+            writer.writerow(["title", "status", "before_bytes", "after_bytes", "saved_bytes", "episodes", "failures"])
+        for title in titles:
+            if title in already_done:
                 continue
-            print(f"=== {show} ===")
-            process_show(unmanic_url, library_id, os.path.join(share_path, show), show, shares_root, container_root, f)
+            print(f"=== {title} ===")
+            process_title(unmanic_url, library_id, os.path.join(share_path, title), title, shares_root, container_root, f)
             f.flush()
 
 
@@ -402,8 +402,8 @@ def main():
     ap.add_argument("--csv", default="strip_progress.csv")
     ap.add_argument("--yes", action="store_true", help="Don't prompt - auto-install plugins and auto-fix pip cache ownership")
     ap.add_argument("--share", help="Skip the share-picker prompt")
-    ap.add_argument("--scope", choices=["all", "show", "alphabet"], help="Skip the scope-picker prompt")
-    ap.add_argument("--show", help="With --scope show: exact show folder name")
+    ap.add_argument("--scope", choices=["all", "title", "alphabet"], help="Skip the scope-picker prompt")
+    ap.add_argument("--title", help="With --scope title: exact title folder name")
     ap.add_argument("--letters", help="With --scope alphabet: e.g. 'A' or 'C-F'")
     args = ap.parse_args()
 
@@ -424,29 +424,29 @@ def main():
     share = args.share or prompt_numbered_choice(shares, "Pick a share to run on:")
     share_path = os.path.join(args.shares_root, share)
 
-    shows = list_shows(share_path)
-    if not shows:
-        print(f"No shows found under {share_path}")
+    titles = list_titles(share_path)
+    if not titles:
+        print(f"No titles found under {share_path}")
         sys.exit(1)
 
-    scope = args.scope or prompt_numbered_choice(["all", "show", "alphabet"], "Run on all shows, one picked show, or an alphabet range?")
+    scope = args.scope or prompt_numbered_choice(["all", "title", "alphabet"], "Run on all titles, one picked title, or an alphabet range?")
 
     if scope == "all":
-        target_shows = shows
-    elif scope == "show":
-        target_shows = [args.show] if args.show else [search_shows_interactive(shows)]
+        target_titles = titles
+    elif scope == "title":
+        target_titles = [args.title] if args.title else [search_titles_interactive(titles)]
     else:
-        target_shows = pick_alphabet_range(shows) if not args.letters else [
-            s for s in shows if (args.letters.split("-")[0][:1] <= s[:1].upper() <= (args.letters.split("-")[-1][:1]))
+        target_titles = pick_alphabet_range(titles) if not args.letters else [
+            s for s in titles if (args.letters.split("-")[0][:1] <= s[:1].upper() <= (args.letters.split("-")[-1][:1]))
         ]
 
-    print(f"Processing {len(target_shows)} show(s) from '{share}'.")
+    print(f"Processing {len(target_titles)} title(s) from '{share}'.")
 
-    library_id = get_or_create_library(args.unmanic_url, LIBRARY_NAME, os.path.join(share_path, target_shows[0]).replace(args.shares_root, container_root, 1))
+    library_id = get_or_create_library(args.unmanic_url, LIBRARY_NAME, os.path.join(share_path, target_titles[0]).replace(args.shares_root, container_root, 1))
     configure_plugin_settings(args.unmanic_url, library_id, args.audio_languages, args.subtitle_languages, args.strip_codecs)
 
-    run_batch(args.unmanic_url, library_id, share_path, target_shows, args.shares_root, container_root, args.csv)
-    print("Done. See", args.csv, "for per-show results.")
+    run_batch(args.unmanic_url, library_id, share_path, target_titles, args.shares_root, container_root, args.csv)
+    print("Done. See", args.csv, "for per-title results.")
 
 
 if __name__ == "__main__":

@@ -5,9 +5,9 @@ which can cause Plex playback problems) from a media library, driven
 entirely through [Unmanic](https://unmanic.app)'s REST API. No video
 re-encoding — every change is a fast stream-copy remux.
 
-Interactive by default: pick a share, pick a scope (all shows / one show /
+Interactive by default: pick a share, pick a scope (all titles / one title /
 an alphabet range), and go. Safe to interrupt and re-run — already-finished
-shows are skipped via the progress CSV.
+titles are skipped via the progress CSV.
 
 ## What it actually does to a file
 
@@ -40,7 +40,7 @@ python3 unmanic_lang_strip.py
 ```
 
 Fully interactive: prompts for which share to run on, then whether to
-process all shows, one specific show (type 3+ letters to search, picks the
+process all titles, one specific title (type 3+ letters to search, picks the
 single match or lets you choose from a list; type more letters and search
 again if nothing matched), or an alphabet range (e.g. `A` or `C-F`).
 
@@ -48,7 +48,7 @@ Non-interactive / scriptable:
 
 ```
 python3 unmanic_lang_strip.py --yes --share TVSHOWS --scope alphabet --letters A-E
-python3 unmanic_lang_strip.py --yes --share TVSHOWS --scope show --show "Breaking Bad (2008) {tvdb-81189} [tvdbid-81189]"
+python3 unmanic_lang_strip.py --yes --share TVSHOWS --scope title --title "Breaking Bad (2008) {tvdb-81189} [tvdbid-81189]"
 python3 unmanic_lang_strip.py --yes --share Movies --scope all
 ```
 
@@ -63,7 +63,7 @@ python3 unmanic_lang_strip.py --yes --share Movies --scope all
 | `--audio-languages` | `eng` | Comma-separated language codes to keep for audio |
 | `--subtitle-languages` | `eng` | Comma-separated language codes to keep for subtitles |
 | `--strip-codecs` | `ass,ssa` | Comma-separated codecs to strip regardless of language |
-| `--csv` | `strip_progress.csv` | Where per-show results get logged |
+| `--csv` | `strip_progress.csv` | Where per-title results get logged |
 | `--yes` | off | Don't prompt — auto-install missing plugins, auto-fix the pip cache |
 
 ## The pip-cache fix (and why it runs every single time)
@@ -100,9 +100,9 @@ every invocation.
   distinguishes its own in-flight work (from an earlier interrupted run)
   from a genuine external collision, so it won't falsely skip its own
   queue forever.
-- Show titles containing a colon (`:`) don't reliably match Unmanic's
+- Titles containing a colon (`:`) don't reliably match Unmanic's
   history-search API, which can cause this script to report a false
-  "timeout" on an already-successfully-completed show. Verify with a
+  "timeout" on an already-successfully-completed title. Verify with a
   disk-size check before assuming it actually failed.
 - Subtitle-only savings are small in absolute terms (text streams are
   tiny) — the real space win is audio-track stripping on multi-dub files.
