@@ -1,0 +1,3 @@
+__pycache__/
+*.pyc
+strip_progress.csv
