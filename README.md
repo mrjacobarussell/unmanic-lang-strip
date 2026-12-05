@@ -135,12 +135,19 @@ share first.
   distinguishes its own in-flight work (from an earlier interrupted run)
   from a genuine external collision, so it won't falsely skip its own
   queue forever.
-- Titles containing a colon (`:`) don't reliably match Unmanic's
-  history-search API, which can cause this script to report a false
-  "timeout" on an already-successfully-completed title. Verify with a
-  disk-size check before assuming it actually failed.
+- Completion is tracked by the actual task IDs this script itself
+  created, not by matching title text against Unmanic's history-search
+  API — that search is unreliable (breaks on colons, and completely on
+  Movies' `"YYYY - Title"` folder naming vs. the file's own
+  `"Title (YYYY)..."` name, which share no common substring at all). The
+  fail *count* printed per title still uses that fragile search as a
+  best-effort extra, but never affects whether a title is considered
+  done.
 - Subtitle-only savings are small in absolute terms (text streams are
   tiny) — the real space win is audio-track stripping on multi-dub files.
+- Ctrl-C exits the script cleanly, but doesn't cancel anything already
+  queued in Unmanic — those files keep processing regardless. Rerun and
+  it picks up from the CSV.
 
 ## License
 

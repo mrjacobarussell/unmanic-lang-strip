@@ -101,15 +101,18 @@ def ensure_plugins_installed(unmanic_url, auto_yes):
     return True
 
 
+def build_enabled_plugins(unmanic_url):
+    installed = list_installed_plugin_ids(unmanic_url)
+    plugins = list(REQUIRED_PLUGINS)
+    plugins += [p for p in OPTIONAL_PLUGINS if p in installed]
+    return [{"plugin_id": p} for p in plugins]
+
+
 def get_or_create_library(unmanic_url, name, initial_path):
     d = api(unmanic_url, "/settings/libraries", method="GET")
     for lib in d.get("libraries", []):
         if lib["name"] == name:
             return lib["id"]
-
-    enabled_plugins = [{"plugin_id": p} for p in REQUIRED_PLUGINS]
-    if OPTIONAL_PLUGINS and OPTIONAL_PLUGINS[0] in list_installed_plugin_ids(unmanic_url):
-        enabled_plugins.append({"plugin_id": OPTIONAL_PLUGINS[0]})
 
     api(unmanic_url, "/settings/library/write", {
         "library_config": {
@@ -117,7 +120,7 @@ def get_or_create_library(unmanic_url, name, initial_path):
             "enable_remote_only": False, "enable_scanner": False, "enable_inotify": False,
             "priority_score": 0,
         },
-        "plugins": {"enabled_plugins": enabled_plugins},
+        "plugins": {"enabled_plugins": build_enabled_plugins(unmanic_url)},
     })
     d = api(unmanic_url, "/settings/libraries", method="GET")
     for lib in d.get("libraries", []):
@@ -136,9 +139,12 @@ def set_library_path(unmanic_url, library_id, name, path, tags=None):
     # actually changing the worker-group assignment.
     if tags is not None:
         library_config["tags"] = tags
+    # Must always resend the FULL enabled-plugins list, not just the
+    # required ones - this call replaces it outright, so omitting
+    # file_size_metrics here would silently drop it after the first title.
     api(unmanic_url, "/settings/library/write", {
         "library_config": library_config,
-        "plugins": {"enabled_plugins": [{"plugin_id": p} for p in REQUIRED_PLUGINS]},
+        "plugins": {"enabled_plugins": build_enabled_plugins(unmanic_url)},
     })
 
 
@@ -353,12 +359,18 @@ def dir_size(path):
     return int(out.stdout.split()[0]) if out.stdout.strip() else 0
 
 
-def pending_collision_count(unmanic_url, library_id, title_name):
-    d = api(unmanic_url, "/pending/tasks", {"start": 0, "length": 500, "search_value": search_term_for(title_name)})
+def pending_collision_count(unmanic_url, library_id, container_title_path):
+    # Match by real path prefix, not title-text search - the text search
+    # breaks on colons and on Movies' "YYYY - Title" folder naming vs the
+    # file's own "Title (YYYY)..." name entirely, which would silently
+    # report zero collisions (false negative) even when a real one exists.
+    d = api(unmanic_url, "/pending/tasks", {"start": 0, "length": 5000})
+    prefix = container_title_path.rstrip("/") + "/"
     # Only count tasks NOT in our own library as real collisions - a match
     # against our own library_id is just our own in-flight work from an
     # earlier (crashed) run still draining, not an external block.
-    return sum(1 for t in d.get("results", []) if t.get("library_id") != library_id)
+    return sum(1 for t in d.get("results", [])
+               if t.get("library_id") != library_id and t.get("abspath", "").startswith(prefix))
 
 
 def get_container_mounts(container_name):
@@ -433,21 +445,41 @@ def bump_to_top(unmanic_url, task_ids):
             print(f"  WARN: failed to bump tasks to top: {e}")
 
 
-def wait_for_completion(unmanic_url, title_name, expected_count, start_ts, timeout_s=1800):
-    term = search_term_for(title_name)
+def pending_ids_still_queued(unmanic_url, task_ids):
+    # Fragile to match completion by title-text search against Unmanic's
+    # history (breaks on colons, and completely on Movies' "YYYY - Title"
+    # folder naming vs the file's own "Title (YYYY)..." name - unrelated
+    # word order, zero substring overlap). Tracking our own real task IDs
+    # against the pending queue instead is naming-convention-independent:
+    # once a task we created is no longer pending, it's finished one way
+    # or another, full stop.
+    d = api(unmanic_url, "/pending/tasks", {"start": 0, "length": 5000})
+    still_pending = {t["id"] for t in d.get("results", [])}
+    return [tid for tid in task_ids if tid in still_pending]
+
+
+def wait_for_completion(unmanic_url, title_name, task_ids, start_ts, timeout_s=1800):
+    expected_count = len(task_ids)
     deadline = time.time() + timeout_s
     while time.time() < deadline:
-        d = api(unmanic_url, "/history/tasks", {"start": 0, "length": max(expected_count, 20), "search_value": term})
-        done = sum(1 for t in d.get("results", []) if t.get("finish_time", 0) > start_ts)
-        if done >= expected_count:
-            fails = sum(1 for t in d.get("results", []) if t.get("finish_time", 0) > start_ts and not t.get("task_success"))
-            return done, fails
+        remaining = pending_ids_still_queued(unmanic_url, task_ids)
+        if not remaining:
+            # All our tasks left the pending queue - best-effort fail
+            # count via history text search (only used for the printed
+            # number, never for the done/not-done decision above).
+            term = search_term_for(title_name)
+            try:
+                d = api(unmanic_url, "/history/tasks", {"start": 0, "length": max(expected_count, 20), "search_value": term})
+                fails = sum(1 for t in d.get("results", []) if t.get("finish_time", 0) > start_ts and not t.get("task_success"))
+            except Exception:
+                fails = -1  # unknown - history search didn't match, but the tasks genuinely finished
+            return expected_count, fails
         time.sleep(10)
     return None, None
 
 
 def process_title(unmanic_url, library_id, title_path, title_name, to_container, csv_writer):
-    collision = pending_collision_count(unmanic_url, library_id, title_name)
+    collision = pending_collision_count(unmanic_url, library_id, to_container(title_path))
     if collision > 0:
         print(f"  SKIP - {collision} tasks already pending under another library")
         csv_writer.writerow([title_name, "skipped_collision", "", "", "", "", ""])
@@ -474,7 +506,7 @@ def process_title(unmanic_url, library_id, title_path, title_name, to_container,
         csv_writer.writerow([title_name, "queue_failed", before, "", "", len(files), ""])
         return
 
-    done, fails = wait_for_completion(unmanic_url, title_name, len(queued_ids), start_ts)
+    done, fails = wait_for_completion(unmanic_url, title_name, queued_ids, start_ts)
     if done is None:
         print(f"  TIMEOUT waiting for {title_name}")
         csv_writer.writerow([title_name, "timeout", before, "", "", len(queued_ids), ""])
@@ -590,4 +622,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nInterrupted - exiting. Already-queued files will keep processing in Unmanic; rerun to pick up where the CSV left off.")
+        sys.exit(130)
