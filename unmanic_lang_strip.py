@@ -448,7 +448,7 @@ def run_batch(unmanic_url, library_id, share_path, titles, shares_root, containe
             if title in already_done:
                 continue
             print(f"=== {title} ===")
-            process_title(unmanic_url, library_id, os.path.join(share_path, title), title, shares_root, container_root, f)
+            process_title(unmanic_url, library_id, os.path.join(share_path, title), title, shares_root, container_root, writer)
             f.flush()
 
 
