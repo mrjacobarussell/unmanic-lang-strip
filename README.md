@@ -42,7 +42,23 @@ python3 unmanic_lang_strip.py
 Fully interactive: prompts for which share to run on, then whether to
 process all titles, one specific title (type 3+ letters to search, picks the
 single match or lets you choose from a list; type more letters and search
-again if nothing matched), or an alphabet range (e.g. `A` or `C-F`).
+again if nothing matched), or an alphabet range (e.g. `A` or `C-F`). Then
+prompts for which worker group should run the job — pick an existing one or
+create a new one with however many workers you want.
+
+### Why a dedicated worker group matters
+
+Unmanic routes a pending task to a worker group by matching tags — a task
+only goes to a worker group if its library shares a tag with that group
+(or, for a zero-tag group, only libraries with zero tags). This match
+happens in the database query itself, filtering by tag *before* sorting by
+priority — so a dedicated worker group assigned to this tool's library
+never sits idle behind some unrelated higher-priority task from a
+different library/tag. It's simply excluded from that query entirely, not
+skipped over in a shared list. Picking (or creating) your own worker group
+here is what guarantees this tool's jobs don't compete for the same worker
+slots as any other Unmanic pipeline you're already running (e.g. a
+transcode library watching the same share) — each runs fully isolated.
 
 Non-interactive / scriptable:
 
@@ -64,7 +80,10 @@ python3 unmanic_lang_strip.py --yes --share Movies --scope all
 | `--subtitle-languages` | `eng` | Comma-separated language codes to keep for subtitles |
 | `--strip-codecs` | `ass,ssa` | Comma-separated codecs to strip regardless of language |
 | `--csv` | `strip_progress.csv` | Where per-title results get logged |
-| `--yes` | off | Don't prompt — auto-install missing plugins, auto-fix the pip cache |
+| `--yes` | off | Don't prompt — auto-install missing plugins, auto-fix the pip cache, skip the worker-group prompt (default routing) unless `--worker-group` is also given |
+| `--worker-group` | — | Worker group name to run on. Created with `--worker-count` if it doesn't already exist. Skips the worker-group prompt. |
+| `--worker-count` | — | Number of workers, only used when creating a new group via `--worker-group` |
+| `--skip-worker-group` | off | Don't touch worker-group assignment at all — leave default routing |
 
 ## The pip-cache fix (and why it runs every single time)
 

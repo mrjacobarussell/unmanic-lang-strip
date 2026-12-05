@@ -126,15 +126,81 @@ def get_or_create_library(unmanic_url, name, initial_path):
     raise RuntimeError("Failed to create library")
 
 
-def set_library_path(unmanic_url, library_id, name, path):
+def set_library_path(unmanic_url, library_id, name, path, tags=None):
+    library_config = {
+        "id": library_id, "name": name, "path": path,
+        "enable_remote_only": False, "enable_scanner": False, "enable_inotify": False,
+        "priority_score": 0,
+    }
+    # Omitting "tags" preserves whatever's already set - only pass it when
+    # actually changing the worker-group assignment.
+    if tags is not None:
+        library_config["tags"] = tags
     api(unmanic_url, "/settings/library/write", {
-        "library_config": {
-            "id": library_id, "name": name, "path": path,
-            "enable_remote_only": False, "enable_scanner": False, "enable_inotify": False,
-            "priority_score": 0,
-        },
+        "library_config": library_config,
         "plugins": {"enabled_plugins": [{"plugin_id": p} for p in REQUIRED_PLUGINS]},
     })
+
+
+# --------------------------------------------------------------------------
+# Worker group assignment
+#
+# Unmanic routes a pending task to a worker group by matching tags: a task
+# is only eligible for a worker group if the task's library shares at
+# least one tag with that group (or, if the group has zero tags, only
+# libraries with zero tags). This match happens in the DB query itself
+# (WHERE tag IN (...) before ORDER BY priority), so a dedicated worker
+# group never sits idle behind a higher-priority task belonging to some
+# other tag - that task is excluded from its query entirely, not skipped
+# over in a shared list.
+# --------------------------------------------------------------------------
+
+def list_worker_groups(unmanic_url):
+    return api(unmanic_url, "/settings/worker_groups", method="GET").get("worker_groups", [])
+
+
+def write_worker_group(unmanic_url, group_id, name, number_of_workers, tags):
+    api(unmanic_url, "/settings/worker_group/write", {
+        "id": group_id, "locked": False, "name": name, "number_of_workers": number_of_workers,
+        "tags": tags, "worker_event_schedules": [],
+    })
+
+
+def create_worker_group(unmanic_url, name, number_of_workers, tag):
+    write_worker_group(unmanic_url, 0, name, number_of_workers, [tag])
+
+
+def pick_or_create_worker_group(unmanic_url, tag, auto_yes, existing_group_name=None, new_worker_count=None):
+    """Assigns `tag` to whichever worker group the user picks/creates, so
+    tasks from our library route to it (see routing note above)."""
+    groups = list_worker_groups(unmanic_url)
+    if existing_group_name:
+        for g in groups:
+            if g["name"] == existing_group_name:
+                if tag not in g["tags"]:
+                    write_worker_group(unmanic_url, g["id"], g["name"], g["number_of_workers"], g["tags"] + [tag])
+                return
+        if new_worker_count is None:
+            print(f"No worker group named '{existing_group_name}' found (pass --worker-count to create it).")
+            sys.exit(1)
+        create_worker_group(unmanic_url, existing_group_name, new_worker_count, tag)
+        print(f"Created worker group '{existing_group_name}' with {new_worker_count} worker(s), tagged '{tag}'.")
+        return
+
+    options = [f"{g['name']} ({g['number_of_workers']} worker(s), tags={g['tags'] or 'none'})" for g in groups]
+    options.append("[create a new worker group]")
+    choice = prompt_numbered_choice(options, "Which worker group should process this?")
+    if choice == options[-1]:
+        name = input("New worker group name: ").strip()
+        count = input("Number of workers [1]: ").strip()
+        count = int(count) if count.isdigit() else 1
+        create_worker_group(unmanic_url, name, count, tag)
+        print(f"Created worker group '{name}' with {count} worker(s), tagged '{tag}'.")
+    else:
+        g = groups[options.index(choice)]
+        if tag not in g["tags"]:
+            write_worker_group(unmanic_url, g["id"], g["name"], g["number_of_workers"], g["tags"] + [tag])
+        print(f"Assigned tag '{tag}' to worker group '{g['name']}'.")
 
 
 def configure_plugin_settings(unmanic_url, library_id, audio_langs, sub_langs, strip_codecs):
@@ -405,6 +471,9 @@ def main():
     ap.add_argument("--scope", choices=["all", "title", "alphabet"], help="Skip the scope-picker prompt")
     ap.add_argument("--title", help="With --scope title: exact title folder name")
     ap.add_argument("--letters", help="With --scope alphabet: e.g. 'A' or 'C-F'")
+    ap.add_argument("--worker-group", help="Worker group name to run on (created with --worker-count if it doesn't exist). Skips the worker-group prompt.")
+    ap.add_argument("--worker-count", type=int, help="Number of workers, only used when creating a new group via --worker-group")
+    ap.add_argument("--skip-worker-group", action="store_true", help="Don't prompt for/assign a worker group - leave default routing")
     args = ap.parse_args()
 
     container_root = args.container_root or args.shares_root
@@ -444,6 +513,18 @@ def main():
 
     library_id = get_or_create_library(args.unmanic_url, LIBRARY_NAME, os.path.join(share_path, target_titles[0]).replace(args.shares_root, container_root, 1))
     configure_plugin_settings(args.unmanic_url, library_id, args.audio_languages, args.subtitle_languages, args.strip_codecs)
+
+    if not args.skip_worker_group:
+        tag = f"{LIBRARY_NAME.lower()}"
+        if args.worker_group:
+            pick_or_create_worker_group(args.unmanic_url, tag, args.yes, existing_group_name=args.worker_group, new_worker_count=args.worker_count)
+        elif not args.yes:
+            pick_or_create_worker_group(args.unmanic_url, tag, args.yes)
+        else:
+            print("--yes set with no --worker-group - leaving default worker routing (pass --worker-group or --skip-worker-group to silence this).")
+        set_library_path(args.unmanic_url, library_id, LIBRARY_NAME,
+                          os.path.join(share_path, target_titles[0]).replace(args.shares_root, container_root, 1),
+                          tags=[tag])
 
     run_batch(args.unmanic_url, library_id, share_path, target_titles, args.shares_root, container_root, args.csv)
     print("Done. See", args.csv, "for per-title results.")
