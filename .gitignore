@@ -1,3 +1,5 @@
 __pycache__/
 *.pyc
 strip_progress.csv
+tvshows_progress.csv
+*_progress.csv
