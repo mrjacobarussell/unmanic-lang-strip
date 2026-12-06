@@ -544,6 +544,11 @@ def run_batch(unmanic_url, library_id, share_path, titles, to_container, csv_pat
 # --------------------------------------------------------------------------
 
 def main():
+    # Otherwise stdout is fully buffered (not line-buffered) whenever it's
+    # not attached to a real terminal - e.g. redirected to a log file for
+    # a long background run - making progress look stuck when it isn't.
+    sys.stdout.reconfigure(line_buffering=True)
+
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--unmanic-url", default=DEFAULT_UNMANIC_URL)
     ap.add_argument("--shares-root", default=DEFAULT_SHARES_ROOT, help="Host path where shares live, e.g. /mnt/user")
