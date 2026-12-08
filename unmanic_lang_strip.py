@@ -303,6 +303,7 @@ def prompt_numbered_choice(options, prompt_text):
 
 
 def search_titles_interactive(titles):
+    """Returns a list of one or more picked titles."""
     min_len = 3
     while True:
         term = input(f"Type {min_len}+ letters to search title names: ").strip()
@@ -315,12 +316,17 @@ def search_titles_interactive(titles):
             min_len = max(min_len, len(term) + 1)
             continue
         if len(matches) == 1:
-            return matches[0]
+            return matches
         print(f"{len(matches)} matches:")
-        choice = prompt_numbered_choice(matches + ["[search again]"], "Pick one (or search again):")
-        if choice == "[search again]":
+        for i, m in enumerate(matches, 1):
+            print(f"  {i}) {m}")
+        raw = input("Pick one or more, comma-separated (e.g. '3' or '3,6,7'), or 's' to search again: ").strip()
+        if raw.lower() == "s":
             continue
-        return choice
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        if parts and all(p.isdigit() and 1 <= int(p) <= len(matches) for p in parts):
+            return [matches[int(p) - 1] for p in parts]
+        print("Invalid choice, try again.")
 
 
 def pick_alphabet_range(titles):
@@ -584,6 +590,13 @@ def main():
     share = args.share or prompt_numbered_choice(shares, "Pick a share to run on:")
     share_path = os.path.join(args.shares_root, share)
 
+    # Namespace the Unmanic library per-share - a single shared library name
+    # meant two concurrent runs (e.g. Movies while a TVSHOWS batch is still
+    # in progress) would race on the same library's path, stomping on each
+    # other and making it look like shares weren't "detected" at all.
+    global LIBRARY_NAME
+    LIBRARY_NAME = f"LANG_STRIP_RUNNER_{share}"
+
     if args.container_root:
         container_share_path = args.container_root
         to_container = lambda host_path: container_share_path + host_path[len(share_path):]
@@ -600,7 +613,7 @@ def main():
     if scope == "all":
         target_titles = titles
     elif scope == "title":
-        target_titles = [args.title] if args.title else [search_titles_interactive(titles)]
+        target_titles = [args.title] if args.title else search_titles_interactive(titles)
     else:
         target_titles = pick_alphabet_range(titles) if not args.letters else [
             s for s in titles if (args.letters.split("-")[0][:1] <= s[:1].upper() <= (args.letters.split("-")[-1][:1]))
