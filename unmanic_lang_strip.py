@@ -458,7 +458,7 @@ def resolve_container_mapping(container_name, share_path, auto_yes, unmanic_url=
         if auto_yes or input(prompt).strip().lower() in ("", "y"):
             def to_container(host_path):
                 return detected + host_path[len(share_path):]
-            return to_container
+            return to_container, container_name
         print("Rejected the detected mount.")
 
     print(f"No usable auto-detected mount for '{share_path}'.")
@@ -469,7 +469,7 @@ def resolve_container_mapping(container_name, share_path, auto_yes, unmanic_url=
 
     def to_container(host_path):
         return manual.rstrip("/") + host_path[len(share_path):]
-    return to_container
+    return to_container, container_name
 
 
 def queue_file(unmanic_url, library_id, host_path, to_container):
@@ -523,7 +523,94 @@ def wait_for_completion(unmanic_url, title_name, task_ids, start_ts, timeout_s=1
     return None, None
 
 
-def process_title(unmanic_url, library_id, title_path, title_name, to_container, csv_writer):
+UNDEFINED_LANG_TAGS = {"und", "zxx", "mul", ""}
+
+
+def needs_processing(container_name, container_path, audio_langs, sub_langs, strip_codecs):
+    """Pre-check via the Unmanic container's own ffprobe (same binary it
+    already has installed - no new host dependency) so a file with only
+    kept-language audio/subtitles and no strippable subtitle codecs never
+    gets queued at all, instead of running a full no-op remux through
+    Unmanic just to find out nothing needed to change. Fails OPEN
+    (returns True, i.e. "queue it") on any error - never silently skip a
+    file we couldn't actually inspect."""
+    keep_audio = {s.strip().lower() for s in audio_langs.split(",") if s.strip()}
+    keep_subs = {s.strip().lower() for s in sub_langs.split(",") if s.strip()}
+    strip_set = {s.strip().lower() for s in strip_codecs.split(",") if s.strip()}
+    try:
+        out = subprocess.run(
+            ["docker", "exec", container_name, "ffprobe", "-v", "quiet",
+             "-print_format", "json", "-show_streams", container_path],
+            capture_output=True, text=True, timeout=30)
+        if out.returncode != 0:
+            return True
+        data = json.loads(out.stdout)
+    except Exception:
+        return True
+    for s in data.get("streams", []):
+        codec_type = s.get("codec_type")
+        if codec_type == "audio":
+            lang = (s.get("tags") or {}).get("language", "").lower()
+            if lang not in UNDEFINED_LANG_TAGS and lang not in keep_audio:
+                return True
+        elif codec_type == "subtitle":
+            if (s.get("codec_name") or "").lower() in strip_set:
+                return True
+            lang = (s.get("tags") or {}).get("language", "").lower()
+            if lang not in UNDEFINED_LANG_TAGS and lang not in keep_subs:
+                return True
+    return False
+
+
+SUBTITLE_SIDECAR_EXTENSIONS = {"srt", "ass", "ssa", "sub", "idx", "vtt", "sup"}
+
+# Common 2/3-letter language codes seen in sidecar subtitle filenames
+# (e.g. "Movie.fre.srt"). Deliberately not exhaustive - an unrecognized
+# filename component is left alone (fail-safe) rather than guessed at.
+KNOWN_LANG_CODES = {
+    "en", "eng", "es", "spa", "fr", "fre", "fra", "de", "ger", "deu",
+    "it", "ita", "pt", "por", "ru", "rus", "zh", "chi", "zho", "ja", "jpn",
+    "ko", "kor", "ar", "ara", "hin", "nl", "dut", "nld", "sv", "swe",
+    "no", "nor", "da", "dan", "fi", "fin", "pl", "pol", "tr", "tur",
+    "el", "gre", "ell", "he", "heb", "th", "tha", "vi", "vie", "id", "ind",
+    "cs", "cze", "ces", "hu", "hun", "ro", "rum", "ron", "uk", "ukr",
+    "bg", "bul", "hr", "hrv", "sr", "srp", "sk", "slo", "slk", "sl", "slv",
+    "et", "est", "lv", "lav", "lt", "lit", "is", "ice", "isl", "ca", "cat",
+    "fil", "tl", "ms", "may", "msa", "bn", "ben", "ta", "tam", "te", "tel",
+    "ur", "urd", "fa", "per", "fas",
+    # Deliberately excludes "hi" (Hindi) - collides with the extremely
+    # common ".hi.srt" Hearing-Impaired/SDH marker convention, which is
+    # not a language tag at all. Better to miss real Hindi sidecars than
+    # delete someone's English HI subtitles.
+}
+
+
+def clean_subtitle_sidecars(title_path, keep_langs):
+    """Deletes standalone subtitle sidecar files (.srt/.ass/.ssa/.sub/.idx/
+    .vtt/.sup) whose filename carries a recognized non-kept language code
+    (e.g. 'Movie.fre.srt'). These sit next to the video file, outside any
+    container stream, so Unmanic's plugins never touch them."""
+    keep = {s.strip().lower() for s in keep_langs.split(",") if s.strip()}
+    removed_files = []
+    for root, _, files in os.walk(title_path):
+        for fname in files:
+            ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else ""
+            if ext not in SUBTITLE_SIDECAR_EXTENSIONS:
+                continue
+            parts = fname.lower().split(".")
+            lang_found = next((p for p in parts[:-1] if p in KNOWN_LANG_CODES), None)
+            if lang_found and lang_found not in keep:
+                fpath = os.path.join(root, fname)
+                try:
+                    os.remove(fpath)
+                    removed_files.append(fname)
+                except OSError:
+                    pass
+    return removed_files
+
+
+def process_title(unmanic_url, library_id, title_path, title_name, to_container, csv_writer,
+                   container_name, audio_langs, sub_langs, strip_codecs):
     collision = pending_collision_count(unmanic_url, library_id, to_container(title_path))
     if collision > 0:
         print(f"  SKIP - {collision} tasks already pending under another library")
@@ -536,12 +623,26 @@ def process_title(unmanic_url, library_id, title_path, title_name, to_container,
         return
 
     before = dir_size(title_path)
+
+    removed_sidecars = clean_subtitle_sidecars(title_path, sub_langs)
+    if removed_sidecars:
+        print(f"  Removed {len(removed_sidecars)} non-English subtitle sidecar file(s): {', '.join(removed_sidecars)}")
+
+    files_to_queue = [f for f in files if needs_processing(container_name, to_container(f), audio_langs, sub_langs, strip_codecs)]
+    if not files_to_queue:
+        after = dir_size(title_path)
+        saved = before - after
+        status = "complete" if removed_sidecars else "skipped_no_change"
+        print(f"  SKIP (no embedded stream changes needed) - sidecars_removed={len(removed_sidecars)} saved={saved}")
+        csv_writer.writerow([title_name, status, before, after, saved, len(files), 0])
+        return
+
     set_library_path(unmanic_url, library_id, LIBRARY_NAME, to_container(title_path))
     time.sleep(1)
 
     start_ts = time.time()
     queued_ids = []
-    for f in files:
+    for f in files_to_queue:
         tid = queue_file(unmanic_url, library_id, f, to_container)
         if tid is not None:
             queued_ids.append(tid)
@@ -563,7 +664,8 @@ def process_title(unmanic_url, library_id, title_path, title_name, to_container,
     csv_writer.writerow([title_name, "complete", before, after, saved, len(queued_ids), fails])
 
 
-def run_batch(unmanic_url, library_id, share_path, titles, to_container, csv_path):
+def run_batch(unmanic_url, library_id, share_path, titles, to_container, csv_path,
+              container_name, audio_langs, sub_langs, strip_codecs):
     already_done = set()
     write_header = not os.path.exists(csv_path)
     if not write_header:
@@ -580,7 +682,8 @@ def run_batch(unmanic_url, library_id, share_path, titles, to_container, csv_pat
             if title in already_done:
                 continue
             print(f"=== {title} ===")
-            process_title(unmanic_url, library_id, os.path.join(share_path, title), title, to_container, writer)
+            process_title(unmanic_url, library_id, os.path.join(share_path, title), title, to_container, writer,
+                          container_name, audio_langs, sub_langs, strip_codecs)
             f.flush()
 
 
@@ -639,8 +742,9 @@ def main():
     if args.container_root:
         container_share_path = args.container_root
         to_container = lambda host_path: container_share_path + host_path[len(share_path):]
+        resolved_container_name = args.container_name
     else:
-        to_container = resolve_container_mapping(args.container_name, share_path, args.yes, args.unmanic_url)
+        to_container, resolved_container_name = resolve_container_mapping(args.container_name, share_path, args.yes, args.unmanic_url)
 
     titles = list_titles(share_path)
     if not titles:
@@ -674,7 +778,8 @@ def main():
             print("--yes set with no --worker-group - leaving default worker routing (pass --worker-group or --skip-worker-group to silence this).")
         set_library_path(args.unmanic_url, library_id, LIBRARY_NAME, initial_container_path, tags=[tag])
 
-    run_batch(args.unmanic_url, library_id, share_path, target_titles, to_container, args.csv)
+    run_batch(args.unmanic_url, library_id, share_path, target_titles, to_container, args.csv,
+              resolved_container_name, args.audio_languages, args.subtitle_languages, args.strip_codecs)
     print("Done. See", args.csv, "for per-title results.")
 
 
