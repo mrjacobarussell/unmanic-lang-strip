@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 DEFAULT_UNMANIC_URL = os.environ.get("UNMANIC_URL", "http://localhost:8888")
@@ -408,12 +409,49 @@ def translate_via_mounts(host_path, mounts):
     return best["Destination"].rstrip("/") + host_path[len(best["Source"].rstrip("/")):]
 
 
-def resolve_container_mapping(container_name, share_path, auto_yes):
+def find_container_by_port(unmanic_url):
+    """Fallback discovery when the given/default --container-name doesn't
+    resolve: find whichever running container actually publishes the port
+    this Unmanic URL is pointed at, so forgetting --container-name (the
+    default is a placeholder, not any real container's name) doesn't
+    silently fall through to the manual-path prompt."""
+    try:
+        port = urllib.parse.urlparse(unmanic_url).port
+        if not port:
+            return None
+        out = subprocess.run(["docker", "ps", "--format", "{{.Names}}"], capture_output=True, text=True, timeout=10)
+        if out.returncode != 0:
+            return None
+        for name in out.stdout.strip().splitlines():
+            port_out = subprocess.run(["docker", "inspect", name, "--format", "{{json .NetworkSettings.Ports}}"],
+                                       capture_output=True, text=True, timeout=10)
+            if port_out.returncode != 0:
+                continue
+            try:
+                ports = json.loads(port_out.stdout) or {}
+            except Exception:
+                continue
+            for bindings in ports.values():
+                for b in bindings or []:
+                    if b.get("HostPort") == str(port):
+                        return name
+    except Exception:
+        pass
+    return None
+
+
+def resolve_container_mapping(container_name, share_path, auto_yes, unmanic_url=None):
     """Figure out the real container-side path for this share, via the
     container's actual bind mounts rather than assuming any naming
     convention - different mounts can (and do, in practice) use
     completely unrelated destination paths for the same share."""
     mounts = get_container_mounts(container_name)
+    if not mounts and unmanic_url:
+        real_name = find_container_by_port(unmanic_url)
+        if real_name and real_name != container_name:
+            print(f"'{container_name}' isn't a real container - found '{real_name}' publishing this Unmanic's port instead.")
+            container_name = real_name
+            mounts = get_container_mounts(container_name)
     detected = translate_via_mounts(share_path, mounts)
     if detected:
         prompt = f"Detected mount: host '{share_path}' -> container '{detected}'. Use this? [Y/n] "
@@ -439,7 +477,8 @@ def queue_file(unmanic_url, library_id, host_path, to_container):
     try:
         resp = api(unmanic_url, "/pending/create", {"path": container_path, "library_id": library_id, "type": "local"})
         return resp.get("id")
-    except Exception:
+    except Exception as e:
+        print(f"  WARN: failed to queue {container_path}: {e}")
         return None
 
 
@@ -601,7 +640,7 @@ def main():
         container_share_path = args.container_root
         to_container = lambda host_path: container_share_path + host_path[len(share_path):]
     else:
-        to_container = resolve_container_mapping(args.container_name, share_path, args.yes)
+        to_container = resolve_container_mapping(args.container_name, share_path, args.yes, args.unmanic_url)
 
     titles = list_titles(share_path)
     if not titles:
