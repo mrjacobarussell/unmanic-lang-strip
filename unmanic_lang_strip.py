@@ -666,12 +666,18 @@ def process_title(unmanic_url, library_id, title_path, title_name, to_container,
 
 def run_batch(unmanic_url, library_id, share_path, titles, to_container, csv_path,
               container_name, audio_langs, sub_langs, strip_codecs):
+    # queue_failed/timeout are transient - do NOT count as "done", or a
+    # one-off failure (DB contention, a slow probe, etc) would permanently
+    # block that title from ever being retried on a rerun with the same
+    # CSV. Everything else (complete, skipped_*, no_video_files) is a
+    # real terminal result worth keeping.
+    RETRYABLE_STATUSES = {"queue_failed", "timeout"}
     already_done = set()
     write_header = not os.path.exists(csv_path)
     if not write_header:
         with open(csv_path) as f:
             for row in csv.reader(f):
-                if row and row[0] != "title":
+                if row and row[0] != "title" and row[1] not in RETRYABLE_STATUSES:
                     already_done.add(row[0])
 
     with open(csv_path, "a", newline="") as f:
