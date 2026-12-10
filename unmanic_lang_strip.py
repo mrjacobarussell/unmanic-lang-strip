@@ -547,13 +547,28 @@ def needs_processing(container_name, container_path, audio_langs, sub_langs, str
         data = json.loads(out.stdout)
     except Exception:
         return True
-    for s in data.get("streams", []):
-        codec_type = s.get("codec_type")
-        if codec_type == "audio":
+    streams = data.get("streams", [])
+    audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+
+    # Fail-safe case - no audio stream in a kept language at all (e.g. the
+    # file is entirely Italian). Matches our own "don't touch audio-only-
+    # foreign files" rule, AND sidesteps a real crash in the third-party
+    # keep_stream_by_language plugin's keep-all-audio fallback path
+    # (KeyError on streams with no tags.title - confirmed live 2026-12-10
+    # on American Dad! S16E01, an Italian-only episode).
+    has_kept_audio = any(
+        (s.get("tags") or {}).get("language", "").lower() in keep_audio
+        or (s.get("tags") or {}).get("language", "").lower() in UNDEFINED_LANG_TAGS
+        for s in audio_streams
+    )
+    if has_kept_audio:
+        for s in audio_streams:
             lang = (s.get("tags") or {}).get("language", "").lower()
             if lang not in UNDEFINED_LANG_TAGS and lang not in keep_audio:
                 return True
-        elif codec_type == "subtitle":
+
+    for s in streams:
+        if s.get("codec_type") == "subtitle":
             if (s.get("codec_name") or "").lower() in strip_set:
                 return True
             lang = (s.get("tags") or {}).get("language", "").lower()
